@@ -313,11 +313,18 @@ class DesktopInteractionTests(unittest.TestCase):
             self.assertIs(app.focus_get(), app.output_text)
             errors.assert_not_called()
 
-    def test_incomplete_interval_reports_review_status_and_next_success_clears_it(self):
+    def test_suspect_results_report_review_status_and_next_success_clears_it(self):
         with self.window() as (app, errors), mock.patch.object(app, "_queue_mathml_render"):
-            for formula, incomplete in (
-                ("[left- 4 5.6 7 " + "\\", True),
-                (r"[-45.67\%, 19.38\%]", False),
+            for formula, warning in (
+                ("[left- 4 5.6 7 " + "\\", "可能不完整"),
+                (r"[-45.67\%, 19.38\%]", ""),
+                (r"\mathrm{Softmax _ _ c{cl}}(X)", "上下标识别可能有误"),
+                (r"\mathrm{Softmax}_{\mathrm{col}}(X)", ""),
+                (r"\sqrt [ [objectObject] ] {x}", "根指数未能确认"),
+                (r"\sqrt[3]{x}", ""),
+                ("95" + "\\", "公式可能被截断"),
+                (r"95\%", ""),
+                (r"[ - 1 2.5 , 8.2 5 , 1 0 ]", ""),
             ):
                 app.worker_queue.put(("success", {
                     "formula": formula, "elapsed": 0.8,
@@ -328,8 +335,8 @@ class DesktopInteractionTests(unittest.TestCase):
                 app._poll_worker_queue()
                 app.update()
                 self.assertEqual(app.output_text.get("1.0", "end-1c"), formula)
-                if incomplete:
-                    self.assertIn("可能不完整", app.status_var.get())
+                if warning:
+                    self.assertIn(warning, app.status_var.get())
                     self.assertTrue(app.feedback_toast.winfo_ismapped())
                 else:
                     self.assertIn("识别完成", app.status_var.get())

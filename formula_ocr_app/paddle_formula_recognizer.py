@@ -37,6 +37,9 @@ try:
         numeric_interval_needs_retry,
         recover_numeric_interval,
     )
+    from formula_ocr_app.radical_recovery import missing_degree, recover_degree
+    from formula_ocr_app.recognition_artifacts import needs_artifact_retry, recover_artifact
+    from formula_ocr_app.script_recovery import recover_scripts, script_needs_review
     from formula_ocr_app.runtime_paths import (
         is_paddle_model_cached,
         paddle_runtime_cache_dir,
@@ -50,6 +53,9 @@ except ModuleNotFoundError as exc:  # Allows ``python formula_ocr_app/app.py``.
     from model_api import DownloadProgressCallback, ModelDownloadError
     from model_catalog import DEFAULT_MODEL_ID
     from numeric_intervals import numeric_interval_needs_retry, recover_numeric_interval
+    from radical_recovery import missing_degree, recover_degree
+    from recognition_artifacts import needs_artifact_retry, recover_artifact
+    from script_recovery import recover_scripts, script_needs_review
     from runtime_paths import (
         is_paddle_model_cached,
         paddle_runtime_cache_dir,
@@ -117,26 +123,33 @@ class PaddleFormulaRecognizer:
         self._ensure_model()
         assert self._preprocess_spec is not None
 
-        tensor = _preprocess_image(Path(image_path).resolve(), self._preprocess_spec)
-        formula = self._predict_tensor(tensor)
-        if (
-            self._preprocess_spec.family == "unimernet"
-            and numeric_interval_needs_retry(formula)
-        ):
-            # Only a recognizably incomplete numeric interval may retry. The
-            # existing predictor reads two endpoint crops; no model switch,
-            # download, recursive retry or changes to ordinary preprocessing.
-            try:
-                formula = recover_numeric_interval(
-                    load_rgb_image(image_path),
-                    formula,
-                    lambda image: self._predict_tensor(
-                        _preprocess_rgb_image(image, self._preprocess_spec)
-                    ),
-                )
-            except (PaddleOCRNotReadyError, OSError):
-                pass  # An optional retry must not discard the original result.
-        return formula
+        spec = self._preprocess_spec
+        image = _load_formula_image(Path(image_path).resolve(), spec)
+
+        def recognize(view: Any) -> str:
+            return self._predict_tensor(_preprocess_rgb_image(view, spec))
+
+        formula = recognize(image)
+        if spec.family != "unimernet":
+            return formula
+        if numeric_interval_needs_retry(formula):
+            recover = recover_numeric_interval
+        elif missing_degree(formula):
+            recover = recover_degree
+        elif script_needs_review(formula):
+            recover = recover_scripts
+        elif needs_artifact_retry(formula):
+            recover = recover_artifact
+        else:
+            return formula
+
+        # All repairs share a two-pass budget. Never recurse, load another
+        # model or discard a usable first reading if an optional pass fails.
+        try:
+            repaired = recover(image, formula, recognize)
+            return clean_recognized_latex(repaired) if repaired != formula else formula
+        except (PaddleOCRNotReadyError, OSError, ValueError):
+            return formula
 
     def _predict_tensor(self, tensor: Any) -> str:
         assert self._predictor is not None
@@ -415,7 +428,10 @@ def _load_model_configuration(config_path: Path) -> tuple[_PreprocessSpec, _Form
     try:
         import yaml
 
-        config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        # The serialized tokenizer accounts for most of this multi-MB file.
+        # Both loaders use SafeConstructor; never fall back to an unsafe loader.
+        loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+        config = yaml.load(config_path.read_text(encoding="utf-8"), Loader=loader)
     except Exception as exc:
         raise PaddleOCRNotReadyError(f"无法读取公式模型配置：{config_path}") from exc
     if not isinstance(config, dict):
@@ -498,12 +514,23 @@ def _single_channel_value(value: Any, default: float) -> float:
         return default
 
 
-def _preprocess_image(image_path: Path, spec: _PreprocessSpec) -> Any:
+def _load_formula_image(image_path: Path, spec: _PreprocessSpec) -> Any:
     try:
         image = load_rgb_image(image_path)
     except Exception as exc:
         raise PaddleOCRNotReadyError(f"无法读取公式图片：{image_path}") from exc
-    return _preprocess_rgb_image(image, spec)
+    if spec.family == "unimernet":
+        import numpy as np
+        from PIL import Image, ImageOps
+
+        # Detect light ink on a dark canvas once for all passes. Sampling
+        # keeps the extra memory independent of the screenshot resolution.
+        sample = np.asarray(image.resize((64, 64), Image.Resampling.NEAREST).convert("L"))
+        if sample.max() >= 160 and np.mean(sample < 96) > 0.75:
+            border = np.concatenate((sample[0], sample[-1], sample[:, 0], sample[:, -1]))
+            if np.mean(border < 96) > 0.9:
+                return ImageOps.invert(image)
+    return image
 
 
 def _preprocess_rgb_image(image: Any, spec: _PreprocessSpec) -> Any:

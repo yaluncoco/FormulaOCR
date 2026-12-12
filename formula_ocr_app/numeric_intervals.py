@@ -60,6 +60,11 @@ def numeric_interval_needs_retry(latex: str) -> bool:
         return False
     # A bare "left" is a known decoder artifact, as in "[left- 4 5.6 7 \\".
     text = re.sub(r"\\?(?:left|right)\b", "", latex)
+    # A complete list or vector is not an incomplete two-endpoint interval.
+    compact = _compact(text)
+    if compact.count(",") >= 2 and (compact[0], compact[-1]) in {("[", "]"), ("(", ")")}:
+        if all(_number(part) is not None for part in compact[1:-1].split(",")):
+            return False
     return bool(
         re.search(r"\d", text)
         and re.fullmatch(r"[\d\s+−.,%\\()\[\]-]+", text)

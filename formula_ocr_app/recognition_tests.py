@@ -6,6 +6,7 @@ import queue
 import shutil
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import unittest
@@ -13,6 +14,7 @@ import zipfile
 import zlib
 from pathlib import Path
 from unittest import mock
+from xml.etree import ElementTree
 
 import formula_ocr_app.mixtex_model_downloader as mixtex_downloader
 import formula_ocr_app.model_runtime as model_runtime
@@ -30,10 +32,16 @@ from formula_ocr_app.download_utils import (
 from formula_ocr_app.formula_formats import (
     clean_recognized_latex,
     export_formula_docx,
+    latex_to_asciimath,
     latex_to_equation_environment,
     latex_to_html,
     latex_to_markdown_block,
     latex_to_markdown_inline,
+    latex_to_mathml,
+    latex_to_typst,
+    latex_to_word_linear,
+    mathml_to_omml,
+    mathml_to_word_mathml,
 )
 from formula_ocr_app.image_utils import image_to_rgb
 from formula_ocr_app.interprocess_lock import InterProcessFileLock
@@ -95,11 +103,13 @@ from formula_ocr_app.onnx_runtime import (
 )
 from formula_ocr_app.paddle_formula_recognizer import (
     PaddleFormulaRecognizer,
+    PaddleFormulaRuntimeError,
+    _load_formula_image,
     _load_model_configuration,
     _normalize_latex_ocr_text,
     _normalize_unimernet_text,
     _opencv_gray_from_rgb,
-    _preprocess_image,
+    _preprocess_rgb_image,
     _PreprocessSpec,
     _UniMERNetDecoder,
 )
@@ -139,9 +149,17 @@ from formula_ocr_app.runtime_paths import (
     paddle_model_has_data,
     remove_external_model,
     remove_paddle_model,
+    resolve_paddle_model_dir,
     runtime_cache_dir,
     runtime_log_dir,
 )
+from formula_ocr_app.radical_recovery import missing_degree, recover_degree
+from formula_ocr_app.recognition_artifacts import (
+    needs_artifact_retry,
+    recognition_warning,
+    recover_artifact,
+)
+from formula_ocr_app.script_recovery import recover_scripts, script_needs_review
 from formula_ocr_app.unimernet_onnx_model_downloader import (
     UNIMERNET_ONNX_MODEL_FILES,
     UNIMERNET_ONNX_TOTAL_SIZE,
@@ -363,6 +381,8 @@ class NumericIntervalRecoveryTests(unittest.TestCase):
         for formula in (
             r"[-45.67\%, 19.38\%]",
             r"\left(-0.5, +100\%\right]",
+            r"[ - 1 2.5 , 8.2 5 , 1 0 ]",
+            r"\left(1,2,3,4\right)",
             r"x^2+y^2=1",
             r"[a,b]",
             r"\begin{bmatrix}1&2\\3&4\end{bmatrix}",
@@ -431,12 +451,351 @@ class NumericIntervalRecoveryTests(unittest.TestCase):
                 self.assertIsNone(split_numeric_interval_image(image))
 
 
-class DirectPaddleRecognizerTests(unittest.TestCase):
-    def test_pp_formulanet_configuration_builds_direct_backend(self) -> None:
-        config_path = Path(
-            "formula_ocr_app/.cache/runtime/paddlex/official_models/"
-            "PP-FormulaNet_plus-S/inference.yml"
+class ScriptRecoveryTests(unittest.TestCase):
+    image_path = Path(__file__).with_name("testdata") / "softmax_col.png"
+    broken = (
+        r"\delta _{ \mathrm { lat } } = \mathrm { Softmax _ _ c{ cl } } "
+        r"\big ( S_{ \mathrm { BCA } }^{ \top } \big ) \cdot V"
+    )
+    reread = (
+        r"\delta _{ \mathrm { lat } } = \mathrm { Softmax } _{ \mathrm { col } } "
+        r"( S_{ \mathrm { BCA } }^{ \top } ) \cdot V"
+    )
+    expected = (
+        r"\delta_{\mathrm{lat}} = \mathrm{Softmax}_{\mathrm{col}} "
+        r"\big ( S_{\mathrm{BCA}}^{\top} \big ) \cdot V"
+    )
+
+    @staticmethod
+    def _backend(family: str = "unimernet") -> PaddleFormulaRecognizer:
+        backend = PaddleFormulaRecognizer()
+        backend._predictor = object()
+        backend._preprocess_spec = _PreprocessSpec(family=family, input_size=(384, 384))
+        return backend
+
+    def test_two_distinct_rereads_repair_only_the_damaged_label(self) -> None:
+        import numpy as np
+        from formula_ocr_app.image_utils import load_rgb_image
+
+        backend = self._backend()
+        alternate = self.reread.replace(
+            r"\mathrm { Softmax } _{ \mathrm { col } }", r"\operatorname{Softmax}_{col}"
         )
+        with (
+            mock.patch.object(
+                backend, "_predict_tensor", side_effect=[self.broken, self.reread, alternate]
+            ) as predict,
+            mock.patch(
+                "formula_ocr_app.paddle_formula_recognizer.load_rgb_image", wraps=load_rgb_image
+            ) as load,
+        ):
+            self.assertEqual(backend.predict(self.image_path), self.expected)
+        load.assert_called_once()
+        self.assertEqual(predict.call_count, 3)
+        tensors = [call.args[0] for call in predict.call_args_list]
+        for tensor in tensors:
+            self.assertEqual(tensor.shape, (1, 1, 384, 384))
+        self.assertFalse(np.array_equal(tensors[0], tensors[1]))
+        self.assertFalse(np.array_equal(tensors[1], tensors[2]))
+        self.assertEqual(clean_recognized_latex(self.expected), self.expected)
+
+    def test_echo_repair_uses_image_readings_not_an_operator_dictionary(self) -> None:
+        from PIL import Image
+
+        with Image.open(self.image_path) as image:
+            for broken, valid in (
+                (
+                    r"\mathrm{Y__o{ot}}=\mathrm{Pool__a{ag}}(X)",
+                    r"\mathrm{Y}_{\mathrm{out}}=\mathrm{Pool}_{\mathrm{avg}}(X)",
+                ),
+                (r"\mathrm{Mix ^ ^ r{rw}}(X)", r"\mathrm{Mix}^{\mathrm{row}}(X)"),
+                (r"A__{abc}+B_{12}", r"A_{abc}+B_{12}"),
+                (r"A__{\mathrm{abc}}", r"A_{\mathrm{abc}}"),
+                (r"x__i{i}", r"x_{i}"),
+                (r"\mathrm{Softmax__c{cl}}(X)", r"\mathrm{Softmax}_{\mathrm{cal}}(X)"),
+            ):
+                with self.subTest(broken=broken):
+                    result = recover_scripts(image, broken, lambda _: valid)
+                    self.assertEqual(clean_recognized_latex(result), valid)
+
+    def test_reread_cannot_replace_other_symbols_indices_or_script_direction(self) -> None:
+        from PIL import Image
+
+        with Image.open(self.image_path) as image:
+            for conflict in (
+                self.reread.replace("col", "row"),
+                self.reread.replace("col", "co"),
+                self.reread.replace("col", "column"),
+                self.reread.replace("BCA", "BGA"),
+                self.reread.replace("delta", "vartheta"),
+                self.reread.replace("V", "W"),
+                self.reread.replace("cdot", "times"),
+                self.reread.replace("top", "bot"),
+                self.reread.replace("Softmax", "Softmin"),
+                self.reread.replace("_", "^"),
+                self.reread + "}",
+                self.broken,
+                "",
+            ):
+                with self.subTest(conflict=conflict):
+                    read = mock.Mock(return_value=conflict)
+                    self.assertEqual(recover_scripts(image, self.broken, read), self.broken)
+                    read.assert_called_once()
+            read = mock.Mock(side_effect=[self.reread, self.reread.replace("col", "cal")])
+            self.assertEqual(recover_scripts(image, self.broken, read), self.broken)
+            self.assertEqual(read.call_count, 2)
+
+    def test_recover_lost_delimiters_only_at_matching_ocr_artifacts(self) -> None:
+        from PIL import Image
+
+        with Image.open(self.image_path) as image:
+            for broken in (
+                r"\mathrm{Mix__c{cl}}\ S_{k}\big V",
+                r"\mathrm{Mix__c{cl}}\ S_{k}\big",
+                r"\mathrm{Mix}_{col}\ S_{k}\big ) \cdot V",
+            ):
+                retry = r"\mathrm{Mix}_{col}(S_{k})\cdot V"
+                repaired = recover_scripts(image, broken, lambda _: retry)
+                self.assertFalse(script_needs_review(repaired))
+                self.assertIn("(", repaired)
+                self.assertIn(")", repaired)
+                self.assertIn(r"\cdot V", repaired)
+            original = r"\mathrm{Mix__c{cl}}\ S_{k}\big W"
+            self.assertEqual(recover_scripts(image, original, lambda _: retry), original)
+
+    def test_valid_labels_nested_indices_and_escaped_text_do_not_retry(self) -> None:
+        for formula in (
+            self.expected,
+            r"\mathrm{Softmax}_{\mathrm{ccl}}(x)",
+            r"\operatorname{Pool}_{row}(X)",
+            r"x_{i_{j}}^{n^2}",
+            r"\text{a__b}",
+            r"a\_\_b",
+            r"\hat{x}^{2}_{i}",
+            r"\mathrm{speed of light}",
+            r"\mathrm{A_{i}}_{j}",
+            r"x_\mathrm{A_{i}}",
+            r"\mathrm{A_{i+j}}",
+        ):
+            with self.subTest(formula=formula):
+                self.assertFalse(script_needs_review(formula))
+                self.assertEqual(clean_recognized_latex(formula), formula)
+                read = mock.Mock()
+                self.assertEqual(recover_scripts(None, formula, read), formula)
+                read.assert_not_called()
+
+    def test_ambiguous_or_oversized_inputs_are_not_guessed(self) -> None:
+        read = mock.Mock()
+        for formula in (
+            r"x__",
+            r"x_ _{\frac{1}{2}}",
+            r"A^^{abc",
+            r"x__{a}\\y",
+            r"\begin{matrix}x__{ij}\end{matrix}",
+            "a" * 2100 + self.broken,
+        ):
+            self.assertEqual(recover_scripts(None, formula, read), formula)
+        for width, height in ((5000, 1000), (180, 8)):
+            image = mock.Mock(width=width, height=height)
+            self.assertEqual(recover_scripts(image, self.broken, read), self.broken)
+        read.assert_not_called()
+
+    def test_optional_failure_keeps_first_result_and_other_models_do_not_retry(self) -> None:
+        for family, readings in (
+            ("unimernet", [self.broken, self.reread, PaddleFormulaRuntimeError("failed")]),
+            ("unimernet", [self.broken, OSError("unavailable")]),
+            ("latex_ocr", [self.broken]),
+            ("unimernet", [self.expected]),
+        ):
+            backend = self._backend(family)
+            with mock.patch.object(backend, "_predict_tensor", side_effect=readings) as predict:
+                self.assertEqual(backend.predict(self.image_path), readings[0])
+                self.assertEqual(predict.call_count, len(readings))
+
+    def test_dark_screenshot_and_light_original_give_identical_tensors(self) -> None:
+        import numpy as np
+        from PIL import Image, ImageOps
+
+        with Image.open(self.image_path) as source:
+            light = source.convert("RGB")
+        tensors = []
+        for image in (light, ImageOps.invert(light)):
+            backend = self._backend()
+            with (
+                mock.patch(
+                    "formula_ocr_app.paddle_formula_recognizer.load_rgb_image", return_value=image
+                ),
+                mock.patch.object(backend, "_predict_tensor", return_value="x") as predict,
+            ):
+                backend.predict(self.image_path)
+                tensors.append(predict.call_args.args[0])
+        np.testing.assert_array_equal(*tensors)
+
+    def test_mathml_and_word_keep_grouped_subscripts_and_transpose(self) -> None:
+        mathml = latex_to_mathml(self.expected)
+        for output in (mathml, mathml_to_word_mathml(mathml), mathml_to_omml(mathml)):
+            root = ElementTree.fromstring(output)
+            scripts = [
+                tuple("".join(child.itertext()) for child in node)
+                for node in root.iter()
+                if node.tag.split("}")[-1] in {"msub", "msubsup", "sSub", "sSubSup"}
+            ]
+            self.assertEqual(scripts, [("δ", "lat"), ("Softmax", "col"), ("S", "BCA", "⊤")])
+        for convert in (latex_to_word_linear, latex_to_asciimath, latex_to_typst):
+            text = convert(self.expected)
+            self.assertNotIn("big", text)
+            self.assertIn("⊤", text)
+            self.assertIn("col", text)
+        self.assertIn("Softmax_(col)", latex_to_word_linear(self.expected))
+
+    def test_cached_model_recognizes_real_screenshot_variants(self) -> None:
+        """End-to-end check with no automatic download or alternate model."""
+
+        from PIL import Image, ImageOps
+
+        model = "PP-FormulaNet_plus-S"
+        if not is_paddle_model_cached(model):
+            self.skipTest("local PP-FormulaNet+ S model is not present")
+        recognizer = FormulaRecognizer(model_name=model, model_dir=resolve_paddle_model_dir(model))
+        self.addCleanup(recognizer.close)
+        with Image.open(self.image_path) as source:
+            image = source.convert("RGB")
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "test.png"
+            for case, view in (
+                ("original", image),
+                ("small", image.resize((384, 53), Image.Resampling.LANCZOS)),
+                ("large", image.resize((640, 89), Image.Resampling.LANCZOS)),
+                ("margin", ImageOps.expand(image, 80, fill="white")),
+                ("dark", ImageOps.invert(image)),
+            ):
+                with self.subTest(case=case):
+                    view.save(path)
+                    latex = recognizer.predict(path)
+                    root = ElementTree.fromstring(latex_to_mathml(latex))
+                    self.assertEqual("".join(root.itertext()), "δlat=Softmaxcol(SBCA⊤)·V", latex)
+                    self.assertIn(r"\mathrm{Softmax}_{\mathrm{col}}", latex)
+                    self.assertFalse(script_needs_review(latex))
+
+
+class FormulaAuditRegressionTests(unittest.TestCase):
+    data = Path(__file__).with_name("testdata")
+    broken = r"\sqrt [ [object Object] ] { x + y }"
+
+    def test_layer_norm_is_not_a_logarithm(self) -> None:
+        for name in ("LN", "Log", "MAX", "SiN", "Exp"):
+            with self.subTest(name=name):
+                text = r"\operatorname{" + " ".join(name) + "}(x)"
+                expected = r"\operatorname{" + name + "}(x)"
+                self.assertEqual(clean_recognized_latex(text), expected)
+                self.assertEqual(clean_recognized_latex(expected), expected)
+        self.assertEqual(
+            clean_recognized_latex(r"\operatorname{L N}(X)+\operatorname{l n}(x)"),
+            r"\operatorname{LN}(X)+\ln(x)",
+        )
+        self.assertEqual(clean_recognized_latex(r"\operatorname*{L N}"), r"\operatorname*{LN}")
+
+    def test_no_internal_markers_or_spurious_numbers(self) -> None:
+        text = r"X=(\\operatorname{{ A g g P o o l }}(x))"
+        cleaned = clean_recognized_latex(text)
+        self.assertNotIn("\ufff0", cleaned)
+        self.assertNotIn("\ufff1", cleaned)
+        self.assertEqual(clean_recognized_latex("\ufff099\ufff1"), "\ufff099\ufff1")
+        for env in ("aligned", "gathered"):
+            tex = rf"\begin{{{env}}}x=y\\z=t\end{{{env}}}"
+            mm = latex_to_mathml(tex)
+            for output in (mm, mathml_to_word_mathml(mm), mathml_to_omml(mm)):
+                glyphs = "".join(ElementTree.fromstring(output).itertext())
+                self.assertEqual(glyphs, "x=yz=t")
+        explicit = latex_to_mathml(r"\begin{align}a&=b\\c&=d\end{align}")
+        self.assertIn("(1)", explicit)
+
+    def test_radical_reuses_two_local_readings_without_guessing(self) -> None:
+        from PIL import Image
+
+        with Image.open(self.data / "cube_root.png") as im:
+            for readings, degree in ((["3", "^{3}"], "3"), (["n", "n"], "n"),
+                                     (["m { + } n", "m+n"], "m+n")):
+                read = mock.Mock(side_effect=readings)
+                self.assertEqual(recover_degree(im, self.broken, read), rf"\sqrt[{degree}]{{ x + y }}")
+                first, second = [call.args[0] for call in read.call_args_list]
+                self.assertNotEqual(first.size, second.size)
+                self.assertLess(first.width, im.width)
+            for readings in (["3", "5"], ["x", "y"], [r"\sqrt{3}"], [""], ["0"], ["^"]):
+                read = mock.Mock(side_effect=readings)
+                self.assertEqual(recover_degree(im, self.broken, read), self.broken)
+
+    def test_no_radical_retry_on_good_indices_or_ambiguous_geometry(self) -> None:
+        from PIL import Image
+
+        read = mock.Mock(side_effect=AssertionError("no evidence for a degree"))
+        for text in (r"\sqrt{x}", r"\sqrt[5]{x}", "y=" + self.broken,
+                     self.broken + "+" + self.broken, r"\text{[object Object]}"):
+            self.assertFalse(missing_degree(text))
+            self.assertEqual(recover_degree(None, text, read), text)
+        for size in ((150, 40), (4000, 1000)):
+            im = Image.new("RGB", size, "white")
+            self.assertEqual(recover_degree(im, self.broken, read), self.broken)
+        read.assert_not_called()
+
+    def test_artifact_repair_requires_two_matching_token_sequences(self) -> None:
+        from PIL import Image
+
+        im = Image.new("RGB", (180, 52), "white")
+        for bad, good in (
+            (r"\frac{x\_ {i}}{y}", r"\frac{x_{i}}{y}"),
+            (r"f\ x_i)", r"f(x_i)"),
+            (r"\left[lfloor x\right\rfloor", r"\left\lfloor x\right\rfloor"),
+        ):
+            self.assertTrue(needs_artifact_retry(bad))
+            read = mock.Mock(return_value=good)
+            fixed = recover_artifact(im, bad, read)
+            self.assertEqual(fixed.replace(" ", ""), good.replace(" ", ""))
+            self.assertEqual(read.call_count, 2)
+            read = mock.Mock(side_effect=[good, good.replace("x", "y")])
+            self.assertEqual(recover_artifact(im, bad, read), bad)
+            self.assertEqual(read.call_count, 2)
+        for text in (r"\text{field\_{i}}", r"\mathrm{x\_{i}}", r"[0,1)",
+                     r"\left[0,1\right)", r"a\_b", r"x_{i}", r"f\ x_i"):
+            self.assertFalse(needs_artifact_retry(text), text)
+        bad = r"x\_{i}+\alpha x"
+        self.assertEqual(recover_artifact(im, bad, lambda _: r"x_{i}+\alphax"), bad)
+
+    def test_warning_is_advisory_and_ignores_escaped_braces(self) -> None:
+        for bad, msg in ((self.broken, "根指数"), ("95" + "\\", "截断"),
+                         (r"x\_{i}", "下标"), (r"\frac{x}{", "分组"),
+                         ("\ufffd", "异常字符")):
+            self.assertIn(msg, recognition_warning(bad))
+        for good in (r"\{x\mid x>0\}", r"\sqrt[n]{x}", r"50\%", r"\left\{x\right.",
+                     r"x\\", r"\begin{cases}a&b\\c&d\end{cases}"):
+            self.assertFalse(recognition_warning(good), good)
+
+    def test_local_paddle_audit_images(self) -> None:
+        model = "PP-FormulaNet_plus-S"
+        if not is_paddle_model_cached(model):
+            self.skipTest("local PP-FormulaNet+ S model is not present")
+        recognizer = FormulaRecognizer(model_name=model, model_dir=resolve_paddle_model_dir(model))
+        self.addCleanup(recognizer.close)
+        for name, fragment in (("cube_root", r"\sqrt[3]"), ("mlp_layer_norm", "{LN}"),
+                               ("batch_norm_index", r"\frac{x_{i}-")):
+            with self.subTest(name=name):
+                tex = recognizer.predict(self.data / (name + ".png"))
+                self.assertIn(fragment, tex.replace(" ", ""))
+                self.assertFalse(recognition_warning(tex))
+                self.assertNotIn(r"\ln", tex)
+                self.assertNotIn(r"\_", tex)
+
+
+class DirectPaddleRecognizerTests(unittest.TestCase):
+    def test_tokenizer_configuration_rejects_python_yaml_tags(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "inference.yml"
+            path.write_text("PostProcess: !!python/tuple [1, 2]", encoding="utf-8")
+            with self.assertRaisesRegex(PaddleFormulaRuntimeError, "无法读取公式模型配置"):
+                _load_model_configuration(path)
+
+    def test_pp_formulanet_configuration_builds_direct_backend(self) -> None:
+        config_path = resolve_paddle_model_dir("PP-FormulaNet_plus-S") / "inference.yml"
         if not config_path.is_file():
             self.skipTest("local PP-FormulaNet+ S configuration is not present")
 
@@ -459,14 +818,8 @@ class DirectPaddleRecognizerTests(unittest.TestCase):
         ImageDraw.Draw(image).rectangle((45, 25, 115, 55), outline="black", width=5)
         image.save(image_path)
 
-        tensor = _preprocess_image(
-            image_path,
-            _PreprocessSpec(
-                family="unimernet",
-                input_size=(384, 384),
-                output_divisor=16,
-            ),
-        )
+        spec = _PreprocessSpec(family="unimernet", input_size=(384, 384), output_divisor=16)
+        tensor = _preprocess_rgb_image(_load_formula_image(image_path, spec), spec)
 
         self.assertEqual(tensor.shape, (1, 1, 384, 384))
         self.assertEqual(tensor.dtype, np.float32)
@@ -559,11 +912,7 @@ class DirectPaddleRecognizerTests(unittest.TestCase):
             input_size=(32, 32),
         )
         recognizer._decoder = decoder
-        with mock.patch(
-            "formula_ocr_app.paddle_formula_recognizer._preprocess_image",
-            return_value=np.zeros((1, 1, 32, 32), dtype=np.float32),
-        ):
-            result = recognizer.predict("unused.png")
+        result = recognizer.predict(Path(__file__).with_name("testdata") / "softmax_col.png")
 
         self.assertEqual(result, r"x^2")
         self.assertEqual(predictor.input.shape, (1, 1, 32, 32))

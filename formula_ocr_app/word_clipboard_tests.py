@@ -170,6 +170,8 @@ CASES = (
     WordMathCase(
         name="aligned",
         latex=r"\begin{aligned}a&=b+c\\d&=e+f\end{aligned}",
+        must_contain=("<mtable", "<mtr>"),
+        must_not_contain=("(1)", "(2)"),
     ),
     WordMathCase(name="binomial", latex=r"\binom{n}{k}=\frac{n!}{k!(n-k)!}"),
     WordMathCase(name="relations", latex=r"a\le b\ne c\ge d\approx e"),
@@ -193,6 +195,16 @@ CASES = (
     WordMathCase(
         name="attention",
         latex=r"\mathrm{Attention}(Q,K,V)=\mathrm{softmax}\left(\frac{QK^T}{\sqrt{d_k}}\right)V",
+    ),
+    WordMathCase(
+        name="roman_operator_subscript_and_transpose",
+        latex=r"\delta_{\mathrm{lat}}=\mathrm{Softmax}_{\mathrm{col}}\big(S_{\mathrm{BCA}}^{\top}\big)\cdot V",
+        must_contain=(
+            '<msub><mrow><mi mathvariant="normal">S</mi>',
+            '<mi mathvariant="normal">c</mi><mi mathvariant="normal">o</mi><mi mathvariant="normal">l</mi>',
+            "<msubsup><mi>S</mi>", "<mo>⊤</mo>", "<mo>·</mo><mi>V</mi>",
+        ),
+        must_not_contain=("<msub><msub>", '<mi mathvariant="normal" />'),
     ),
     WordMathCase(
         name="classification_loss",

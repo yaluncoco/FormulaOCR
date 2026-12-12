@@ -22,6 +22,7 @@ FormulaOCR 是一个本地运行的多模型公式识别工具。它通过精简
 - 安装包不携带模型，可在“模型管理”中按需下载并持久缓存；大模型下载可取消，已完成的断点会保留供下次继续。
 - 自动清理和规范化识别出的 LaTeX；识别完成后由用户按需手动复制。
 - 对 OCR 中高置信度的格式问题做确定性后处理，例如命名运算符、关系符号和 `arg max` 的下置变量；不会调用或切换到其他模型。
+- 对 PP-FormulaNet 等模型输出的重复上下标和关联括号缺失，复用当前模型交叉核对；结果不一致时保留初次输出并提示检查。支持深色背景截图。
 - 支持 LaTeX、Markdown 行内/块公式、equation 环境、MathML、OMML、HTML、AsciiMath、Typst 和 Word 线性公式。
 - 为 Word 优化 MathML 粘贴格式，支持一键复制到剪贴板。
 - 生成 MathML 预览图，并可导出包含公式结果的 DOCX 文件。
@@ -39,6 +40,7 @@ formula_ocr_app/
   model_runtime.py        # 后端注册、模型缓存状态、下载和删除的统一入口
   model_api.py            # 下载进度与异常等轻量公共契约
   paddle_formula_recognizer.py # 直接调用 libpaddle 的公式推理、预处理和解码
+  script_recovery.py       # 重复上下标检测、同模型复读与冲突检查
   recognizer.py           # 旧导入路径的兼容层
   onnx_runtime.py         # ONNX provider 与 SessionOptions 的统一配置
   recognition_tests.py    # 识别后处理、下载和模型切换回归测试
@@ -186,7 +188,7 @@ $env:FORMULA_OCR_CONDA_ENV = "D:\anaconda3\envs\formula_ocr"
 .\build_installer.ps1
 ```
 
-`build_installer.ps1` 会先构建并自检 `dist\FormulaOCR`，再生成 `dist\installer\FormulaOCRSetup-1.2.0.exe` 和对应 SHA-256 文件。公开仓库的 `.github/workflows/release.yml` 会在推送 `v*` 标签时于干净的 Windows runner 上先运行回归测试，再根据 `requirements.txt` 重复构建流程并上传 Release 草稿资产，验证后发布；不需要把第三方 OCR 源码或模型权重提交到仓库。
+`build_installer.ps1` 会先构建并自检 `dist\FormulaOCR`，再生成 `dist\installer\FormulaOCRSetup-<版本号>.exe` 和对应 SHA-256 文件。公开仓库的 `.github/workflows/release.yml` 会在推送 `v*` 标签时于干净的 Windows runner 上先运行回归测试，再根据 `requirements.txt` 重复构建流程并上传 Release 草稿资产，验证后发布；不需要把第三方 OCR 源码或模型权重提交到仓库。
 
 打包产物会输出到：
 
@@ -223,6 +225,10 @@ python -m formula_ocr_app.ui_tests
 CI 会合并运行四个 unittest 模块，并检查每项桌面自检的退出码，任一步失败都会终止该步骤。运行环境自检需要单独启动 Python 进程，以检查启动阶段的惰性加载。
 
 性能改动、测量范围与后续改进建议见 [2026-09 优化审查记录](docs/optimization-2026-09.md)。
+
+v1.2.2 保留 `LN` 和 `ln` 的大小写区别，复核损坏的根指数、下标和括号，修正未编号多行公式的预览与 Word 编号。测试覆盖 512 条不同的主集公式（含 256 条深度学习公式）。具体错例和模型对照见 [公式图片实测报告](docs/formula-audit-2026-12.md)。
+
+v1.2.1 修复了类似 `Softmax` 的多字母下标被拆散、重复识别的问题，并加速 Paddle 模型初始化。原图、缩放、暗色截图和其他公式的实测及复现命令见 [上下标识别检查记录](docs/script-recovery-2026-12.md)。
 
 v1.2.0 新增统一存储和旧模型自动迁移、ONNX 线程控制、后台预览转换及图片重绘优化，详见 [本次验证记录](docs/storage-performance-2026-10.md)。此前版本包含紧凑的更新图标、新版红点提醒及 GitHub API 限流时的发布页备用检查，保留缩放适配、复制提示、百分比区间识别和小屏幕布局修复，详见 [界面与交互检查记录](docs/ui-review-2026-09.md) 与 [数字区间识别检查记录](docs/recognition-review-2026-09.md)。
 

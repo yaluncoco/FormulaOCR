@@ -62,6 +62,7 @@ SYMBOLS = {
     "neq": "≠",
     "times": "×",
     "cdot": "·",
+    "top": "⊤",
     "ast": "∗",
     "pm": "±",
     "mp": "∓",
@@ -181,6 +182,7 @@ def clean_recognized_latex(latex: str) -> str:
         text,
     )
     text = _normalize_spaced_roman_words(text)
+    text = _normalize_roman_scripts(text)
     # A decimal point is one token in the source image. OCR models often emit
     # spaces around it, which several MathML converters render as punctuation
     # rather than as part of the number.
@@ -193,13 +195,14 @@ def clean_recognized_latex(latex: str) -> str:
 
     # OCR spacing cleanup is useful for variables (``x y`` -> ``xy``), but it
     # must not collapse prose inside text-like commands (``\text{if x}``).
+    # One pass: a backslash before a protected command must not consume
+    # the first byte of a temporary placeholder during a second pass.
     protected = re.sub(
         r"\\(?:operatorname|mathrm|text|mathbf)\*?\s*"
-        r"\{(?:[^{}]|\{[^{}]*\})*\}",
+        r"\{(?:[^{}]|\{[^{}]*\})*\}|\\[A-Za-z]+|\\.|\uFFF0",
         _save_fragment,
         text,
     )
-    protected = re.sub(r"\\[A-Za-z]+|\\.", _save_fragment, protected)
     previous = None
     while previous != protected:
         previous = protected
@@ -220,6 +223,43 @@ def clean_recognized_latex(latex: str) -> str:
     text = _normalize_ocr_relation_artifacts(text)
     text = _normalize_named_operator_limits(text)
     return normalize_numeric_formula(text) or text.strip()
+
+
+def _normalize_roman_scripts(text: str) -> str:
+    r"""Keep a roman word and its label as two intact MathML/Word operands.
+
+    In ``\mathrm{Pool_{avg}}`` only the final letter owns the script. Move
+    simple labels outside the font group, retaining the font on both sides.
+    Leave expressions, prose, nested indices and scripted groups alone.
+    """
+
+    if ("_" not in text and "^" not in text) or re.search(r"\\text\s*\{", text):
+        return text
+    if r"\mathrm" not in text and r"\operatorname" not in text:
+        return text
+
+    def split_label(match: re.Match[str]) -> str:
+        # Moving a label outside an unbraced subscript would create a second
+        # script on its parent instead of a nested label.
+        if text[:match.start()].rstrip().endswith(("_", "^")):
+            return match[0]
+        command, name, mark, label = match.groups()
+        return rf"\{command}{{{name}}}{mark}{{\mathrm{{{label}}}}}"
+
+    text = re.sub(
+        r"\\(mathrm|operatorname)\s*\{\s*([A-Za-z]+)\s*([_^])\s*\{\s*([A-Za-z0-9]+)\s*\}\s*\}"
+        r"(?!\s*[_^])",
+        split_label,
+        text,
+    )
+    text = re.sub(
+        r"(?<!\\)([_^])\s*\{\s*\\mathrm\s*\{\s*([A-Za-z0-9]+)\s*\}\s*\}",
+        r"\1{\\mathrm{\2}}",
+        text,
+    )
+    text = re.sub(r"\\mathrm\s*\{\s*([A-Za-z]+)\s*\}\s*(?=[_^])", r"\\mathrm{\1}", text)
+    text = re.sub(r"(\\[a-zA-Z]+)\s+(?=[_^]\{\\mathrm\{)", r"\1", text)
+    return re.sub(r"\^\{\s*\\top\s*\}", r"^{\\top}", text)
 
 
 def _normalize_spaced_roman_words(text: str) -> str:
@@ -331,7 +371,13 @@ def _normalize_named_operators(text: str) -> str:
     """Turn verbose OCR operator markup into stable standard commands."""
 
     def _replace(match: re.Match[str]) -> str:
-        name = re.sub(r"\s+", "", match.group(1)).lower()
+        # LN (LayerNorm) and ln (logarithm) are not interchangeable.
+        # Only lowercase names can be canonical TeX math operators.
+        name = re.sub(r"\s+", "", match.group(1))
+        if name != name.lower():
+            if re.fullmatch(r"[A-Za-z](?:\s+[A-Za-z])+", match.group(1)):
+                return match[0].replace(match.group(1), name, 1)
+            return match[0]
         if name in {"argmax", "argmin"}:
             return "\\arg\\" + name[3:]
         return _NAMED_OPERATOR_COMMANDS.get(name, match.group(0))
@@ -378,8 +424,9 @@ _EMPTY_MATHML = (
 # latex2mathml (as of 3.81) emits malformed XML for a handful of multi-line
 # environments. Remap them to equivalents it renders correctly before parsing.
 _ENV_FALLBACK = {
-    "aligned": "align",
-    "gathered": "align",
+    # Neither environment has equation numbers; align would add (1), (2)...
+    "aligned": "align*",
+    "gathered": "align*",
     "gather": "align",
 }
 
@@ -922,6 +969,7 @@ def latex_to_typst(latex: str) -> str:
         "neq": "!=",
         "times": "times",
         "cdot": "dot",
+        "top": "⊤",
         "sum": "sum",
         "int": "integral",
         "partial": "diff",
@@ -1356,6 +1404,7 @@ def _plain_formula(text: str) -> str:
     text = text.replace("&", " ")
     text = _replace_latex_command(text, "left", "")
     text = _replace_latex_command(text, "right", "")
+    text = re.sub(r"\\(?:big|Big)g?[lrm]?\b\s*(?=[()\[\]|.])", "", text)
     return text
 
 

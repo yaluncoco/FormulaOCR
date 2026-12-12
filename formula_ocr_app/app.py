@@ -56,7 +56,9 @@ try:
         model_user_cache_path,
     )
     from formula_ocr_app.numeric_intervals import numeric_interval_needs_retry
+    from formula_ocr_app.recognition_artifacts import recognition_warning
     from formula_ocr_app.recognition_pipeline import FormulaRecognizer
+    from formula_ocr_app.script_recovery import script_needs_review
     from formula_ocr_app.runtime_paths import (
         model_root_dir,
         runtime_cache_dir,
@@ -107,7 +109,9 @@ except ModuleNotFoundError as exc:  # Allows `python formula_ocr_app/app.py`.
         model_user_cache_path,
     )
     from numeric_intervals import numeric_interval_needs_retry
+    from recognition_artifacts import recognition_warning
     from recognition_pipeline import FormulaRecognizer
+    from script_recovery import script_needs_review
     from runtime_paths import (
         model_root_dir,
         runtime_cache_dir,
@@ -2205,6 +2209,14 @@ class FormulaOCRApp(tk.Tk):
                     anchor=self.recognize_button,
                     warning=True,
                 )
+            elif script_needs_review(formula):
+                self._show_feedback(
+                    "上下标识别可能有误，请核对或放大原公式后重新截图",
+                    anchor=self.recognize_button,
+                    warning=True,
+                )
+            elif warning := recognition_warning(formula):
+                self._show_feedback(warning, anchor=self.recognize_button, warning=True)
             else:
                 self.feedback_toast.hide()
                 self.status_var.set(f"识别完成，用时 {elapsed:.2f} 秒；结果已保留")
